@@ -77,18 +77,22 @@ cp_status cp_file_dev_open(const char*path,int create,cp_blockdev**out){if(!path
  d->ops=&file_ops;d->ctx=c;*out=d;return CP_OK;}
 
 typedef struct { cp_trace_op op; unsigned char *data; } sim_op;
-struct cp_sim_dev { unsigned char *disk,*durable;uint64_t bytes;sim_op *ops;size_t n,cap,synced_ops;int crashed; };
+struct cp_sim_dev { unsigned char *disk;uint64_t bytes;sim_op *ops;size_t n,cap;int crashed; };
 void cp_sim_dev_destroy(cp_sim_dev*s);
 typedef struct {cp_sim_dev*s;int owns;} sim_ctx;
-static cp_status sim_read(cp_blockdev*d,uint64_t o,void*b,size_t n){if(!d||!b||!io_valid(o,n))return CP_E_RANGE;sim_ctx*c=d->ctx;if(c->s->crashed)return CP_E_CRASHED;if((uint64_t)n>c->s->bytes-o)return CP_E_RANGE;memcpy(b,c->s->disk+o,n);return CP_OK;}
+static cp_status sim_read(cp_blockdev*d,uint64_t o,void*b,size_t n){if(!d||!b||!io_valid(o,n))return CP_E_RANGE;sim_ctx*c=d->ctx;if(c->s->crashed)return CP_E_CRASHED;if(o>c->s->bytes||(uint64_t)n>c->s->bytes-o)return CP_E_RANGE;memcpy(b,c->s->disk+o,n);return CP_OK;}
 static cp_status sim_add(cp_sim_dev*s,cp_trace_op op,const void*data){if(s->n==s->cap){size_t z=s->cap?s->cap*2:32;sim_op*p=realloc(s->ops,z*sizeof(*p));if(!p)return CP_E_NOMEM;s->ops=p;s->cap=z;}sim_op*x=&s->ops[s->n];x->op=op;x->data=NULL;if(data&&op.len){x->data=malloc(op.len);if(!x->data)return CP_E_NOMEM;memcpy(x->data,data,op.len);}s->n++;return CP_OK;}
 static cp_status sim_write(cp_blockdev*d,uint64_t o,const void*b,size_t n){if(!d||!b||!io_valid(o,n)||n>UINT32_MAX)return CP_E_RANGE;sim_ctx*c=d->ctx;cp_sim_dev*s=c->s;if(s->crashed)return CP_E_CRASHED;if(o>s->bytes||(uint64_t)n>s->bytes-o)return CP_E_RANGE;cp_trace_op op={CP_OP_WRITE,o,(uint32_t)n,(uint64_t)s->n};cp_status r=sim_add(s,op,b);if(r==CP_OK)memcpy(s->disk+o,b,n);return r;}
-static cp_status sim_sync(cp_blockdev*d){sim_ctx*c=d->ctx;if(c->s->crashed)return CP_E_CRASHED;cp_sim_dev*s=c->s;if(!s->durable){s->durable=calloc(1,(size_t)s->bytes);if(!s->durable)return CP_E_NOMEM;memcpy(s->durable,s->disk,(size_t)s->bytes);}size_t end=s->n;cp_status r=sim_add(s,(cp_trace_op){CP_OP_SYNC,0,0,0},NULL);if(r!=CP_OK)return r;for(size_t i=s->synced_ops;i<end;i++){sim_op*x=&s->ops[i];if(x->op.kind==CP_OP_WRITE)memcpy(s->durable+x->op.off,x->data,x->op.len);}s->synced_ops=s->n;return CP_OK;}
+static cp_status sim_sync(cp_blockdev *dev) {
+    sim_ctx *ctx = dev->ctx;
+    if (ctx->s->crashed) return CP_E_CRASHED;
+    return sim_add(ctx->s, (cp_trace_op){CP_OP_SYNC, 0, 0, 0}, NULL);
+}
 static cp_status sim_size(cp_blockdev*d,uint64_t*out){*out=((sim_ctx*)d->ctx)->s->bytes;return CP_OK;}
 static void sim_dev_close(cp_blockdev*d){if(d){sim_ctx*c=d->ctx;if(c&&c->owns)cp_sim_dev_destroy(c->s);free(c);free(d);}}
 static const cp_blockdev_ops sim_ops={sim_read,sim_write,sim_sync,sim_size,sim_dev_close};
-cp_status cp_sim_dev_create(uint64_t bytes,cp_sim_dev**out_s,cp_blockdev**out_d){if(!out_s||!out_d||!bytes||bytes>SIZE_MAX||bytes%CP_SECTOR_SIZE)return CP_E_RANGE;cp_sim_dev*s=calloc(1,sizeof(*s));cp_blockdev*d=calloc(1,sizeof(*d));sim_ctx*c=calloc(1,sizeof(*c));if(!s||!d||!c){free(s);free(d);free(c);return CP_E_NOMEM;}s->disk=calloc(1,(size_t)bytes);s->durable=calloc(1,(size_t)bytes);if(!s->disk||!s->durable){free(s->disk);free(s->durable);free(s);free(d);free(c);return CP_E_NOMEM;}s->bytes=bytes;c->s=s;d->ops=&sim_ops;d->ctx=c;*out_s=s;*out_d=d;return CP_OK;}
-void cp_sim_dev_destroy(cp_sim_dev*s){if(s){for(size_t i=0;i<s->n;i++)free(s->ops[i].data);free(s->ops);free(s->disk);free(s->durable);free(s);}}
+cp_status cp_sim_dev_create(uint64_t bytes,cp_sim_dev**out_s,cp_blockdev**out_d){if(!out_s||!out_d||!bytes||bytes>SIZE_MAX||bytes%CP_SECTOR_SIZE)return CP_E_RANGE;cp_sim_dev*s=calloc(1,sizeof(*s));cp_blockdev*d=calloc(1,sizeof(*d));sim_ctx*c=calloc(1,sizeof(*c));if(!s||!d||!c){free(s);free(d);free(c);return CP_E_NOMEM;}s->disk=calloc(1,(size_t)bytes);if(!s->disk){free(s);free(d);free(c);return CP_E_NOMEM;}s->bytes=bytes;c->s=s;d->ops=&sim_ops;d->ctx=c;*out_s=s;*out_d=d;return CP_OK;}
+void cp_sim_dev_destroy(cp_sim_dev*s){if(s){for(size_t i=0;i<s->n;i++)free(s->ops[i].data);free(s->ops);free(s->disk);free(s);}}
 size_t cp_sim_trace_len(const cp_sim_dev*s){return s?s->n:0;}
 const cp_trace_op*cp_sim_trace_at(const cp_sim_dev*s,size_t i){return s&&i<s->n?&s->ops[i].op:NULL;}
 static uint64_t rng_next(uint64_t*x){*x^=*x<<13;*x^=*x>>7;*x^=*x<<17;return *x;}

@@ -24,9 +24,6 @@ size_t cp_coordinator_shard_for(const cp_coordinator*c,uint64_t k){return c?hash
 size_t cp_coordinator_shard_count(const cp_coordinator*c){return c?c->n:0;}
 cp_status cp_coordinator_put(cp_coordinator*c,uint64_t k,uint64_t v){if(!c)return CP_E_RANGE;shard*s=&c->s[cp_coordinator_shard_for(c,k)];pthread_mutex_lock(&s->mu);cp_status r=cp_store_put(s->store,k,v);pthread_mutex_unlock(&s->mu);return r;}
 cp_status cp_coordinator_get(cp_coordinator*c,uint64_t k,uint64_t*v){if(!c)return CP_E_RANGE;shard*s=&c->s[cp_coordinator_shard_for(c,k)];pthread_mutex_lock(&s->mu);cp_status r=cp_store_get(s->store,k,v);pthread_mutex_unlock(&s->mu);return r;}
-typedef struct {cp_scan_fn cb;void*ctx;} scan_ctx;
-static int scan_proxy(uint64_t k,uint64_t v,void*p){scan_ctx*c=p;return c->cb(k,v,c->ctx);}
-cp_status cp_coordinator_scan(cp_coordinator*c,uint64_t a,uint64_t b,cp_scan_fn cb,void*ctx){if(!c||!cb)return CP_E_RANGE;if(a>b)return CP_OK;scan_ctx x={cb,ctx};for(size_t i=0;i<c->n;i++){pthread_mutex_lock(&c->s[i].mu);cp_status r=cp_store_scan(c->s[i].store,a,b,scan_proxy,&x);pthread_mutex_unlock(&c->s[i].mu);if(r!=CP_OK)return r;}return CP_OK;}
 typedef struct {uint64_t key;size_t nl,nr;int used;} frequency;
 typedef struct {cp_kv*data;size_t n,cap;} kv_vec;
 typedef struct {cp_join_row*data;size_t n,cap;} row_vec;
@@ -35,6 +32,72 @@ typedef struct {const cp_kv*l,*r;size_t nl,nr;row_vec result;cp_status status;} 
 static int power_capacity(size_t n,size_t*out){size_t p=1;while(p<n){if(p>SIZE_MAX/2)return 0;p*=2;}*out=p;return 1;}
 static frequency*freq_find(frequency*t,size_t cap,uint64_t key,int create){size_t j=(size_t)hash_key(key)&(cap-1);while(t[j].used){if(t[j].key==key)return &t[j];j=(j+1)&(cap-1);}if(!create)return NULL;t[j].used=1;t[j].key=key;return &t[j];}
 static int vec_push(kv_vec*v,cp_kv x){if(v->n==v->cap){size_t z=v->cap?v->cap*2:64;if(z<v->cap||z>SIZE_MAX/sizeof(cp_kv))return 0;cp_kv*p=realloc(v->data,z*sizeof(*p));if(!p)return 0;v->data=p;v->cap=z;}v->data[v->n++]=x;return 1;}
+
+typedef struct {
+    shard *source;
+    uint64_t first, last;
+    kv_vec rows;
+    cp_status status;
+    pthread_t thread;
+    int started;
+} scan_job;
+
+static int collect_scan_row(uint64_t key, uint64_t value, void *context) {
+    scan_job *job = context;
+    if (vec_push(&job->rows, (cp_kv){key, value})) return 1;
+    job->status = CP_E_NOMEM;
+    return 0;
+}
+
+static void *scan_shard(void *context) {
+    scan_job *job = context;
+    pthread_mutex_lock(&job->source->mu);
+    cp_status status = cp_store_scan(job->source->store, job->first, job->last,
+                                    collect_scan_row, job);
+    pthread_mutex_unlock(&job->source->mu);
+    if (job->status == CP_OK) job->status = status;
+    return NULL;
+}
+
+cp_status cp_coordinator_scan(cp_coordinator *coordinator, uint64_t first,
+                             uint64_t last, cp_scan_fn callback, void *context) {
+    if (!coordinator || !callback) return CP_E_RANGE;
+    if (first > last) return CP_OK;
+    scan_job *jobs = calloc(coordinator->n, sizeof(*jobs));
+    if (!jobs) return CP_E_NOMEM;
+
+    for (size_t i = 0; i < coordinator->n; ++i) {
+        scan_job *job = &jobs[i];
+        job->source = &coordinator->s[i];
+        job->first = first;
+        job->last = last;
+        if (i + 1 < coordinator->n &&
+            pthread_create(&job->thread, NULL, scan_shard, job) == 0)
+            job->started = 1;
+        else
+            scan_shard(job);
+    }
+
+    cp_status status = CP_OK;
+    for (size_t i = 0; i < coordinator->n; ++i) {
+        scan_job *job = &jobs[i];
+        if (job->started) pthread_join(job->thread, NULL);
+        if (status == CP_OK) status = job->status;
+    }
+    for (size_t i = 0; i < coordinator->n && status == CP_OK; ++i) {
+        const kv_vec *rows = &jobs[i].rows;
+        for (size_t j = 0; j < rows->n; ++j) {
+            if (!callback(rows->data[j].key, rows->data[j].value, context)) {
+                status = CP_E_IO;
+                break;
+            }
+        }
+    }
+    for (size_t i = 0; i < coordinator->n; ++i) free(jobs[i].rows.data);
+    free(jobs);
+    return status;
+}
+
 static int row_push(row_vec*v,cp_join_row x){if(v->n==v->cap){size_t z=v->cap?v->cap*2:64;if(z<v->cap||z>SIZE_MAX/sizeof(cp_join_row))return 0;cp_join_row*p=realloc(v->data,z*sizeof(*p));if(!p)return 0;v->data=p;v->cap=z;}v->data[v->n++]=x;return 1;}
 static void*join_worker(void*arg){join_job*j=arg;j->status=CP_OK;if(j->nr>(SIZE_MAX-1)/2){j->status=CP_E_NOMEM;return NULL;}size_t cap;if(!power_capacity(j->nr*2+1,&cap)){j->status=CP_E_NOMEM;return NULL;}join_ent*t=calloc(cap,sizeof(*t));if(!t){j->status=CP_E_NOMEM;return NULL;}for(size_t i=0;i<j->nr;i++){size_t p=(size_t)hash_key(j->r[i].key)&(cap-1);while(t[p].used)p=(p+1)&(cap-1);t[p]=(join_ent){j->r[i].key,i,1};}for(size_t i=0;i<j->nl;i++){size_t p=(size_t)hash_key(j->l[i].key)&(cap-1);while(t[p].used){if(t[p].key==j->l[i].key&&!row_push(&j->result,(cp_join_row){j->l[i].key,j->l[i].value,j->r[t[p].row].value})){j->status=CP_E_NOMEM;free(t);return NULL;}p=(p+1)&(cap-1);}}free(t);return NULL;}
 static cp_status distribute(cp_coordinator*c,const cp_kv*l,size_t nl,const cp_kv*r,size_t nr,int mitigate,kv_vec*lv,kv_vec*rv,frequency**freq_out,size_t*freq_cap){if(nl>SIZE_MAX-nr||nl+nr>SIZE_MAX/2-1)return CP_E_NOMEM;size_t total=nl+nr,cap;if(!power_capacity(total*2+1,&cap)){return CP_E_NOMEM;}frequency*f=calloc(cap,sizeof(*f));if(!f)return CP_E_NOMEM;for(size_t i=0;i<nl;i++){frequency*x=freq_find(f,cap,l[i].key,1);if(x->nl==SIZE_MAX){free(f);return CP_E_NOMEM;}x->nl++;}for(size_t i=0;i<nr;i++){frequency*x=freq_find(f,cap,r[i].key,1);if(x->nr==SIZE_MAX){free(f);return CP_E_NOMEM;}x->nr++;}for(size_t i=0;i<nl;i++){frequency*x=freq_find(f,cap,l[i].key,0);size_t target=(mitigate&&x&&(x->nl>=8||x->nr>=8))?i%c->n:cp_coordinator_shard_for(c,l[i].key);if(!vec_push(&lv[target],l[i])){free(f);return CP_E_NOMEM;}}for(size_t i=0;i<nr;i++){frequency*x=freq_find(f,cap,r[i].key,0);if(mitigate&&x&&(x->nl>=8||x->nr>=8)){for(size_t target=0;target<c->n;target++)if(!vec_push(&rv[target],r[i])){free(f);return CP_E_NOMEM;}}else if(!vec_push(&rv[cp_coordinator_shard_for(c,r[i].key)],r[i])){free(f);return CP_E_NOMEM;}}*freq_out=f;*freq_cap=cap;return CP_OK;}
@@ -42,4 +105,50 @@ cp_status cp_coordinator_join_ex(cp_coordinator*c,const cp_kv*l,size_t nl,const 
 done:for(size_t i=0;i<c->n;i++){free(lv?lv[i].data:NULL);free(rv?rv[i].data:NULL);free(jobs?jobs[i].result.data:NULL);}free(lv);free(rv);free(jobs);free(threads);free(started);return status;}
 cp_status cp_coordinator_join(cp_coordinator*c,const cp_kv*l,size_t nl,const cp_kv*r,size_t nr,cp_join_row**out,size_t*count){return cp_coordinator_join_ex(c,l,nl,r,nr,1,out,count);}
 void cp_coordinator_explain(cp_coordinator*c,const cp_kv*l,size_t nl,const cp_kv*r,size_t nr,FILE*out){cp_coordinator_explain_ex(c,l,nl,r,nr,1,out);}
-void cp_coordinator_explain_ex(cp_coordinator*c,const cp_kv*l,size_t nl,const cp_kv*r,size_t nr,int mitigate,FILE*out){if(!c||!out||(!l&&nl)||(!r&&nr))return;kv_vec*lv=calloc(c->n,sizeof(*lv)),*rv=calloc(c->n,sizeof(*rv));if(!lv||!rv){free(lv);free(rv);fprintf(out,"explain unavailable: allocation failed\n");return;}frequency*f=NULL;size_t cap=0;cp_status s=distribute(c,l,nl,r,nr,mitigate,lv,rv,&f,&cap);if(s!=CP_OK){fprintf(out,"explain unavailable: status=%d\n",s);}else{size_t hot=0;for(size_t i=0;i<cap;i++)if(f[i].used&&(f[i].nl>=8||f[i].nr>=8))hot++;fprintf(out,"shards=%zu left=%zu right=%zu hot_keys=%zu\n",c->n,nl,nr,hot);for(size_t i=0;i<c->n;i++)fprintf(out,"shard %zu: left_rows=%zu right_rows=%zu rows_moved=%zu\n",i,lv[i].n,rv[i].n,lv[i].n+rv[i].n);}free(f);for(size_t i=0;i<c->n;i++){free(lv[i].data);free(rv[i].data);}free(lv);free(rv);}
+void cp_coordinator_explain_ex(cp_coordinator *coordinator, const cp_kv *left,
+                               size_t left_count, const cp_kv *right,
+                               size_t right_count, int mitigate, FILE *out) {
+    if (!coordinator || !out || (!left && left_count) || (!right && right_count))
+        return;
+    kv_vec *lv = calloc(coordinator->n, sizeof(*lv));
+    kv_vec *rv = calloc(coordinator->n, sizeof(*rv));
+    if (!lv || !rv) {
+        free(lv);
+        free(rv);
+        fputs("explain unavailable: allocation failed\n", out);
+        return;
+    }
+
+    frequency *freq = NULL;
+    size_t cap = 0;
+    cp_status status = distribute(coordinator, left, left_count, right,
+                                  right_count, mitigate, lv, rv, &freq, &cap);
+    if (status != CP_OK) {
+        fprintf(out, "explain unavailable: status=%d\n", status);
+    } else {
+        size_t hot = 0;
+        for (size_t i = 0; i < cap; ++i)
+            if (freq[i].used && (freq[i].nl >= 8 || freq[i].nr >= 8)) ++hot;
+        fprintf(out, "shards=%zu left=%zu right=%zu hot_keys=%zu\n",
+                coordinator->n, left_count, right_count, hot);
+        for (size_t dest = 0; dest < coordinator->n; ++dest) {
+            size_t moved = 0;
+            for (size_t i = 0; i < lv[dest].n; ++i)
+                moved += (size_t)(cp_coordinator_shard_for(coordinator,
+                                  lv[dest].data[i].key) != dest);
+            for (size_t i = 0; i < rv[dest].n; ++i)
+                moved += (size_t)(cp_coordinator_shard_for(coordinator,
+                                  rv[dest].data[i].key) != dest);
+            fprintf(out, "shard %zu: left_rows=%zu right_rows=%zu rows_moved=%zu\n",
+                    dest, lv[dest].n, rv[dest].n, moved);
+        }
+    }
+
+    free(freq);
+    for (size_t i = 0; i < coordinator->n; ++i) {
+        free(lv[i].data);
+        free(rv[i].data);
+    }
+    free(lv);
+    free(rv);
+}

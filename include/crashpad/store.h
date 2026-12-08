@@ -19,8 +19,11 @@ void cp_store_close(cp_store *store);
  * Puts then return CP_E_IO until cp_store_recover succeeds. */
 cp_status cp_store_put(cp_store *store, uint64_t key, uint64_t value);
 cp_status cp_store_get(cp_store *store, uint64_t key, uint64_t *value_out);
+/* A callback returning zero stops the scan; this is reported as CP_E_IO. */
 cp_status cp_store_scan(cp_store *store, uint64_t first, uint64_t last,
                         cp_scan_fn callback, void *context);
+/* Checkpoint publishes a new snapshot generation and reclaims WAL slots after
+ * metadata sync. Ambiguous metadata I/O errors require cp_store_recover(). */
 cp_status cp_store_checkpoint(cp_store *store);
 cp_status cp_store_recover(cp_store *store);
 uint64_t cp_store_operation_count(const cp_store *store);
@@ -35,8 +38,10 @@ cp_status cp_coordinator_open(const char *directory, size_t nshards,
 void cp_coordinator_close(cp_coordinator *coordinator);
 cp_status cp_coordinator_put(cp_coordinator *, uint64_t key, uint64_t value);
 cp_status cp_coordinator_get(cp_coordinator *, uint64_t key, uint64_t *value);
-/* Scans shards sequentially without a global snapshot. The callback runs while
- * the current shard and store locks are held; it must not re-enter them. */
+/* Collects the inclusive range in parallel, with a separate read view per shard.
+ * The caller's thread then delivers rows in shard order and ascending key order
+ * within each shard, without holding shard locks. Returning zero from the
+ * callback stops delivery and returns CP_E_IO. */
 cp_status cp_coordinator_scan(cp_coordinator *, uint64_t first, uint64_t last,
                               cp_scan_fn callback, void *context);
 cp_status cp_coordinator_join(cp_coordinator *, const cp_kv *left, size_t nleft,

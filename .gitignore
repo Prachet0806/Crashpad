@@ -23,6 +23,7 @@ Testing/
 /bench-data/
 /coordinator-test-data/
 /coordinator-test-*/
+/scan-test-data/
 /left-rel.txt
 /right-rel.txt
 

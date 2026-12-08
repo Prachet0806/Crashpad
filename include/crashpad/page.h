@@ -13,8 +13,8 @@
  * hole in the heap that cp_page_compact() reclaims.
  *
  * Integrity: `checksum` is CRC32C over the whole page with the checksum field
- * zeroed. A page whose checksum fails is treated as torn/corrupt: recovery
- * restores it from a full-page image in the WAL rather than trusting it.
+ * zeroed. A checksum failure invalidates the page's checkpoint candidate.
+ * Store recovery selects a valid checkpoint and replays logical WAL entries.
  *
  * All multi-byte fields are little-endian on disk. M1 may assume a
  * little-endian host; add explicit conversions if that ever changes.
