@@ -5,8 +5,10 @@
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     cp_page page;
     memset(&page, 0, sizeof(page));
-    if (size > sizeof(page.bytes)) size = sizeof(page.bytes);
-    if (size) memcpy(page.bytes, data, size);
+    if (size > sizeof(page.bytes))
+        size = sizeof(page.bytes);
+    if (size)
+        memcpy(page.bytes, data, size);
     if (size == sizeof(page.bytes) &&
         cp_page_verify(&page, cp_page_chdr(&page)->page_id) == CP_OK) {
         for (uint16_t i = 0; i < cp_page_chdr(&page)->nslots; ++i) {
@@ -36,7 +38,9 @@ int main(void) {
     for (size_t trial = 0; trial < 100000; ++trial) {
         memcpy(bytes, seed_page.bytes, sizeof(bytes));
         for (size_t changes = 0; changes < 1 + trial % 16; ++changes) {
-            state ^= state << 13; state ^= state >> 17; state ^= state << 5;
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
             size_t offset = (size_t)state % sizeof(bytes);
             bytes[offset] ^= (uint8_t)(state >> 24);
         }

@@ -57,7 +57,8 @@ static inline cp_status cp_dev_write(cp_blockdev *d, uint64_t off, const void *b
 static inline cp_status cp_dev_sync(cp_blockdev *d) { return d->ops->sync(d); }
 static inline cp_status cp_dev_size(cp_blockdev *d, uint64_t *out) { return d->ops->size(d, out); }
 static inline void cp_dev_close(cp_blockdev *d) {
-    if (d) d->ops->close(d);
+    if (d)
+        d->ops->close(d);
 }
 
 /* ---- file backend ------------------------------------------------------ */
@@ -84,12 +85,12 @@ typedef enum {
 } cp_unsynced_policy;
 
 typedef struct {
-    uint64_t crash_point;      /* ops [0, crash_point) were issued before power loss */
+    uint64_t crash_point; /* ops [0, crash_point) were issued before power loss */
     cp_unsynced_policy policy;
-    uint64_t seed;             /* drives CP_UNSYNCED_SUBSET and tear choices; always print it */
-    uint32_t reorder_window;   /* cap on unsynced writes considered for reordering (0 = no cap) */
-    int tear_last_write;       /* if nonzero, the final surviving write lands only partially,
-                                  cut at a sector boundary chosen from seed */
+    uint64_t seed;           /* drives CP_UNSYNCED_SUBSET and tear choices; always print it */
+    uint32_t reorder_window; /* cap on unsynced writes considered for reordering (0 = no cap) */
+    int tear_last_write;     /* if nonzero, the final surviving write lands only partially,
+                                cut at a sector boundary chosen from seed */
 } cp_crash_spec;
 
 typedef struct cp_sim_dev cp_sim_dev; /* opaque */

@@ -110,7 +110,7 @@ void cp_page_compact(cp_page *p);
 
 /* ---- page-sized I/O helpers (page_id -> byte offset = page_id * CP_PAGE_SIZE) */
 
-cp_status cp_page_read(cp_blockdev *dev, uint64_t page_id, cp_page *out);  /* verifies */
-cp_status cp_page_write(cp_blockdev *dev, uint64_t page_id, cp_page *p);   /* seals, then writes */
+cp_status cp_page_read(cp_blockdev *dev, uint64_t page_id, cp_page *out); /* verifies */
+cp_status cp_page_write(cp_blockdev *dev, uint64_t page_id, cp_page *p);  /* seals, then writes */
 
 #endif /* CRASHPAD_PAGE_H */
