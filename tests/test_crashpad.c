@@ -1,5 +1,7 @@
 #include "crashpad/store.h"
 #include "crashpad/pager.h"
+#include "../src/store_internal.h"
+#include "../src/disk_codec.h"
 #include <assert.h>
 #include <stdio.h>
 #include <pthread.h>
@@ -30,11 +32,13 @@ static int count_cb(uint64_t k, uint64_t v, void *p) {
 typedef struct {
     cp_blockdev *inner;
     int fail_write_at, writes, fail_sync, syncs, fail_read_at, reads, partial_read;
+    uint64_t fail_read_offset;
 } fail_dev_ctx;
 static cp_status fail_read(cp_blockdev *d, uint64_t o, void *b, size_t n) {
     fail_dev_ctx *c = d->ctx;
     c->reads++;
-    if (c->partial_read && c->fail_read_at == c->reads) {
+    if ((c->partial_read && c->fail_read_at == c->reads) ||
+        (c->fail_read_offset && o == c->fail_read_offset)) {
         size_t partial = n >= CP_SECTOR_SIZE ? CP_SECTOR_SIZE : n;
         (void)cp_dev_read(c->inner, o, b, partial);
         return CP_E_IO;
@@ -60,36 +64,43 @@ static cp_status fail_size(cp_blockdev *d, uint64_t *out) {
 }
 static void fail_close(cp_blockdev *d) { (void)d; }
 static const cp_blockdev_ops fail_ops = {fail_read, fail_write, fail_sync, fail_size, fail_close};
-typedef struct {
-    uint64_t bytes;
-} noop_dev_ctx;
-static cp_status noop_read(cp_blockdev *d, uint64_t o, void *b, size_t n) {
-    noop_dev_ctx *c = d->ctx;
-    if (o > c->bytes || n > c->bytes - o)
-        return CP_E_RANGE;
-    memset(b, 0, n);
-    return CP_OK;
-}
-static cp_status noop_write(cp_blockdev *d, uint64_t o, const void *b, size_t n) {
-    (void)b;
-    noop_dev_ctx *c = d->ctx;
-    return o <= c->bytes && n <= c->bytes - o ? CP_OK : CP_E_RANGE;
-}
-static cp_status noop_sync(cp_blockdev *d) {
-    (void)d;
-    return CP_OK;
-}
-static cp_status noop_size(cp_blockdev *d, uint64_t *out) {
-    *out = ((noop_dev_ctx *)d->ctx)->bytes;
-    return CP_OK;
-}
-static void noop_close(cp_blockdev *d) {
-    if (d) {
-        free(d->ctx);
-        free(d);
+static void test_put_allocation_failure(void) {
+    cp_sim_dev *sim;
+    cp_blockdev *dev;
+    cp_store *store;
+    assert(cp_sim_dev_create(16u * 1024u * 1024u, &sim, &dev) == CP_OK);
+    assert(cp_store_open(dev, 8, &store) == CP_OK);
+    tree_test_fail_after(store, 0);
+    assert(cp_store_put(store, 0, 7) == CP_E_NOMEM && cp_sim_trace_len(sim) == 0);
+    tree_test_fail_after(store, SIZE_MAX);
+    for (uint64_t key = 0; key < 31; ++key)
+        assert(cp_store_put(store, key, key + 7) == CP_OK);
+
+    size_t trace_len = cp_sim_trace_len(sim);
+    for (size_t allowed = 0; allowed < 2; ++allowed) {
+        tree_test_fail_after(store, allowed);
+        assert(cp_store_put(store, 31, 99) == CP_E_NOMEM);
+        assert(cp_sim_trace_len(sim) == trace_len && cp_store_operation_count(store) == 31);
+        uint64_t value;
+        assert(cp_store_get(store, 31, &value) == CP_E_RANGE);
+        for (uint64_t key = 0; key < 31; ++key)
+            assert(cp_store_get(store, key, &value) == CP_OK && value == key + 7);
     }
+
+    /* Exactly two allocations cover the leaf split and new root. */
+    tree_test_fail_after(store, 2);
+    assert(cp_store_put(store, 31, 99) == CP_OK);
+    assert(cp_store_put(store, 31, 100) == CP_OK); /* Updates need no allocation. */
+    tree_test_fail_after(store, SIZE_MAX);
+    assert(cp_store_recover(store) == CP_OK);
+    uint64_t value;
+    assert(cp_store_get(store, 31, &value) == CP_OK && value == 100);
+    assert(cp_store_operation_count(store) == 33);
+    cp_store_close(store);
+    cp_dev_close(dev);
+    cp_sim_dev_destroy(sim);
 }
-static const cp_blockdev_ops noop_ops = {noop_read, noop_write, noop_sync, noop_size, noop_close};
+
 static void test_wal_io_failures(void) {
     for (int failure = 1; failure <= 3; failure++) {
         cp_sim_dev *sim;
@@ -202,6 +213,8 @@ static void test_checkpoint_recovery_before_wal_reuse(void) {
         cp_store *store;
         assert(cp_store_open(&wrapped, 4, &store) == CP_OK);
         assert(cp_store_put(store, 7, 70) == CP_OK);
+        for (uint64_t tx = 1; tx < CP_WAL_SLOTS; ++tx)
+            assert(cp_store_put(store, 9, tx) == CP_OK);
         ctx.fail_sync = ctx.syncs + 3; /* WAL barrier, leaf sync, metadata sync. */
         assert(cp_store_checkpoint(store) == CP_E_IO);
         ctx.fail_sync = ctx.syncs + 1;
@@ -217,7 +230,7 @@ static void test_checkpoint_recovery_before_wal_reuse(void) {
         }
         size_t start = cp_sim_trace_len(sim);
         assert(cp_store_put(store, 8, 80) == CP_OK);
-        /* Retain the next prepare that overwrites tx 0 after checkpoint recovery. */
+        /* Retain the next prepare that reuses slot zero after checkpoint recovery. */
         cp_crash_spec spec = {start + 1, CP_UNSYNCED_KEEP_ALL, 1, 0, 0};
         assert(cp_sim_crash_image(sim, &spec, &image) == CP_OK);
         cp_store *recovered;
@@ -231,6 +244,101 @@ static void test_checkpoint_recovery_before_wal_reuse(void) {
         cp_dev_close(inner);
         cp_sim_dev_destroy(sim);
     }
+}
+
+static void test_recovery_prefers_latest_snapshot(void) {
+    cp_sim_dev *sim;
+    cp_blockdev *dev;
+    cp_store *store;
+    assert(cp_sim_dev_create(16u * 1024u * 1024u, &sim, &dev) == CP_OK);
+    fail_dev_ctx ctx = {.inner = dev};
+    cp_blockdev wrapped = {&fail_ops, &ctx};
+    assert(cp_store_open(&wrapped, 4, &store) == CP_OK);
+    assert(cp_store_put(store, 7, 70) == CP_OK);
+    assert(cp_store_checkpoint(store) == CP_OK);
+    assert(cp_store_put(store, 8, 80) == CP_OK);
+    assert(cp_store_checkpoint(store) == CP_OK);
+    cp_store_close(store);
+
+    /* A transport failure confined to the older leaf cannot block the latest snapshot. */
+    ctx.fail_read_offset = CP_SNAPSHOT_BASE_B;
+    assert(cp_store_open(&wrapped, 4, &store) == CP_OK);
+    assert(cp_store_recover(store) == CP_OK);
+    uint64_t value;
+    assert(cp_store_get(store, 8, &value) == CP_OK && value == 80);
+    cp_store_close(store);
+    ctx.fail_read_offset = 0;
+
+    /* With the older WAL intact, recovery can still use the older generation. */
+    uint8_t zero[CP_SECTOR_SIZE] = {0};
+    assert(cp_dev_write(dev, CP_SNAPSHOT_BASE_A, zero, sizeof zero) == CP_OK);
+    assert(cp_dev_sync(dev) == CP_OK);
+    assert(cp_store_open(&wrapped, 4, &store) == CP_OK);
+    assert(cp_store_operation_count(store) == 2);
+    assert(cp_store_get(store, 8, &value) == CP_OK && value == 80);
+    cp_store_close(store);
+    cp_dev_close(dev);
+    cp_sim_dev_destroy(sim);
+}
+
+static void test_recovery_rejects_reclaimed_fallback(void) {
+    cp_sim_dev *sim;
+    cp_blockdev *dev;
+    cp_store *store;
+    assert(cp_sim_dev_create(16u * 1024u * 1024u, &sim, &dev) == CP_OK);
+    assert(cp_store_open(dev, 4, &store) == CP_OK);
+    assert(cp_store_put(store, 7, 70) == CP_OK);
+    assert(cp_store_checkpoint(store) == CP_OK);
+    for (uint64_t i = 0; i < CP_WAL_SLOTS; ++i)
+        assert(cp_store_put(store, 9, i) == CP_OK);
+    size_t before_checkpoint = cp_sim_trace_len(sim);
+    assert(cp_store_put(store, 8, 80) == CP_OK);
+    size_t after_put = cp_sim_trace_len(sim);
+    assert(after_put == before_checkpoint + 8);
+
+    /* Crash during the second checkpoint, then immediately after its
+       publication with the first reused prepare retained. */
+    for (size_t point = before_checkpoint; point < after_put; ++point) {
+        cp_crash_spec spec = {point, CP_UNSYNCED_KEEP_ALL, 1, 0, 0};
+        cp_blockdev *image;
+        cp_store *recovered;
+        assert(cp_sim_crash_image(sim, &spec, &image) == CP_OK);
+        assert(cp_store_open(image, 4, &recovered) == CP_OK);
+        uint64_t value;
+        assert(cp_store_get(recovered, 7, &value) == CP_OK && value == 70);
+        assert(cp_store_get(recovered, 9, &value) == CP_OK && value == CP_WAL_SLOTS - 1);
+        cp_status rc = cp_store_get(recovered, 8, &value);
+        if (point == after_put - 1)
+            assert(rc == CP_OK && value == 80);
+        else
+            assert(rc == CP_E_RANGE);
+        cp_store_close(recovered);
+        cp_dev_close(image);
+    }
+
+    /* Damage the newest leaf after its checkpoint was published and slot 1 reused. */
+    uint8_t zero[CP_SECTOR_SIZE] = {0};
+    assert(cp_dev_write(dev, CP_SNAPSHOT_BASE_A, zero, sizeof zero) == CP_OK);
+    assert(cp_dev_sync(dev) == CP_OK);
+    cp_store *opened = NULL;
+    assert(cp_store_open(dev, 4, &opened) == CP_E_CORRUPT && !opened);
+
+    /* The newer descriptor still proves how much the fallback must recover. */
+    assert(cp_dev_write(dev, CP_PAGE_SIZE + 2 * CP_SECTOR_SIZE, zero, sizeof zero) == CP_OK);
+    assert(cp_dev_sync(dev) == CP_OK);
+    assert(cp_store_open(dev, 4, &opened) == CP_E_CORRUPT && !opened);
+
+    /* Even if the descriptor is gone too, live recovery knows its acknowledged count. */
+    assert(cp_dev_write(dev, 0, zero, sizeof zero) == CP_OK);
+    assert(cp_dev_sync(dev) == CP_OK);
+    assert(cp_store_recover(store) == CP_E_CORRUPT);
+    assert(cp_store_operation_count(store) == CP_WAL_SLOTS + 2);
+    uint64_t value;
+    assert(cp_store_get(store, 8, &value) == CP_OK && value == 80);
+    assert(cp_store_put(store, 8, 81) == CP_E_IO);
+    cp_store_close(store);
+    cp_dev_close(dev);
+    cp_sim_dev_destroy(sim);
 }
 
 static void test_empty_checkpoint_file(void) {
@@ -254,29 +362,86 @@ static void test_empty_checkpoint_file(void) {
     remove(path);
 }
 
-static void test_wal_capacity_reclamation(void) {
-    cp_blockdev *d = calloc(1, sizeof(*d));
-    noop_dev_ctx *ctx = calloc(1, sizeof(*ctx));
-    assert(d && ctx);
-    ctx->bytes = 16u * 1024u * 1024u;
-    d->ops = &noop_ops;
-    d->ctx = ctx;
-    cp_store *s;
-    assert(cp_store_open(d, 8, &s) == CP_OK);
-    for (uint64_t i = 0; i < 4096; i++)
-        assert(cp_store_put(s, i, i + 9) == CP_OK);
-    assert(cp_store_put(s, 5000, 1) == CP_E_RANGE);
-    assert(cp_store_checkpoint(s) == CP_OK);
-    assert(cp_store_operation_count(s) == 4096);
-    cp_status after_checkpoint = cp_store_put(s, 5000, 1);
-    if (after_checkpoint != CP_OK)
-        fprintf(stderr, "post-checkpoint WAL put status=%d\n", after_checkpoint);
-    assert(after_checkpoint == CP_OK);
-    uint64_t value = 0;
-    assert(cp_store_get(s, 5000, &value) == CP_OK && value == 1);
-    cp_store_close(s);
-    cp_dev_close(d);
+static void test_upgrade_v2_checkpoint(void) {
+    cp_sim_dev *sim;
+    cp_blockdev *dev;
+    cp_store *store;
+    assert(cp_sim_dev_create(16u * 1024u * 1024u, &sim, &dev) == CP_OK);
+    assert(cp_store_open(dev, 8, &store) == CP_OK);
+    assert(cp_store_put(store, 7, 70) == CP_OK);
+    assert(cp_store_checkpoint(store) == CP_OK);
+    cp_store_close(store);
+
+    /* A first-generation v2 snapshot has the same offsets and page LSNs,
+       but restarts the WAL at zero and uses version-2 records. */
+    cp_page meta;
+    uint64_t id = CP_SNAPSHOT_META_B / CP_PAGE_SIZE;
+    assert(cp_page_read(dev, id, &meta) == CP_OK);
+    const void *raw;
+    uint16_t len;
+    uint8_t cell[56];
+    assert(cp_page_get_cell(&meta, 0, &raw, &len) == CP_OK && len == sizeof cell);
+    memcpy(cell, raw, len);
+    put32(cell + 4, 2);
+    assert(cp_page_delete_cell(&meta, 0) == CP_OK);
+    assert(cp_page_insert_cell(&meta, 0, cell, len) == CP_OK);
+    assert(cp_page_write(dev, id, &meta) == CP_OK);
+    cp_store legacy = {.dev = dev, .snapshot_gen = 1};
+    assert(log_record(&legacy, CP_WAL_PREP, 0, 8, 80) == CP_OK);
+    assert(log_record(&legacy, CP_WAL_COMMIT, 0, 8, 80) == CP_OK);
+    assert(cp_dev_sync(dev) == CP_OK);
+
+    assert(cp_store_open(dev, 8, &store) == CP_OK);
+    assert(cp_store_operation_count(store) == 2);
+    assert(cp_store_put(store, 9, 90) == CP_OK);
+    assert(cp_store_checkpoint(store) == CP_OK);
+    assert(cp_store_put(store, 10, 100) == CP_OK);
+    cp_store_close(store);
+    assert(cp_store_open(dev, 8, &store) == CP_OK);
+    assert(cp_store_operation_count(store) == 4);
+    for (uint64_t key = 7; key <= 10; ++key) {
+        uint64_t value;
+        assert(cp_store_get(store, key, &value) == CP_OK && value == key * 10);
+    }
+    cp_store_close(store);
+    cp_dev_close(dev);
+    cp_sim_dev_destroy(sim);
 }
+
+static void test_wal_capacity_reclamation(void) {
+    cp_sim_dev *sim;
+    cp_blockdev *dev;
+    cp_store *store;
+    assert(cp_sim_dev_create(16u * 1024u * 1024u, &sim, &dev) == CP_OK);
+    assert(cp_store_open(dev, 8, &store) == CP_OK);
+    /* Start the ring away from slot zero. It must wrap without reclaiming
+       live records before the next checkpoint. */
+    for (uint64_t tx = 0; tx < 7; ++tx)
+        assert(cp_store_put(store, tx % 8, tx) == CP_OK);
+    assert(cp_store_checkpoint(store) == CP_OK);
+    for (uint64_t tx = 7; tx < 8209; ++tx)
+        assert(cp_store_put(store, tx % 8, tx) == CP_OK);
+    cp_store_close(store);
+    cp_crash_spec spec = {cp_sim_trace_len(sim), CP_UNSYNCED_DROP_ALL, 1, 0, 0};
+    cp_blockdev *image;
+    assert(cp_sim_crash_image(sim, &spec, &image) == CP_OK);
+    assert(cp_store_open(image, 8, &store) == CP_OK);
+    assert(cp_store_operation_count(store) == 8209);
+    for (uint64_t tx = 8201; tx < 8209; ++tx) {
+        uint64_t value;
+        assert(cp_store_get(store, tx % 8, &value) == CP_OK && value == tx);
+    }
+    assert(cp_store_put(store, 0, 9000) == CP_OK);
+    assert(cp_store_recover(store) == CP_OK);
+    assert(cp_store_operation_count(store) == 8210);
+    uint64_t value;
+    assert(cp_store_get(store, 0, &value) == CP_OK && value == 9000);
+    cp_store_close(store);
+    cp_dev_close(image);
+    cp_dev_close(dev);
+    cp_sim_dev_destroy(sim);
+}
+
 typedef struct {
     cp_coordinator *c;
     uint64_t start;
@@ -665,6 +830,80 @@ static void test_join(void) {
     assert(cp_coordinator_join(c, NULL, 0, NULL, 0, &rows, &n) == CP_OK && n == 0 && rows == NULL);
     cp_coordinator_close(c);
 }
+static void test_join_stores(void) {
+    char left_dir[80], right_dir[80];
+    snprintf(left_dir, sizeof left_dir, "coordinator-test-left-%ld", (long)CP_TEST_PID);
+    snprintf(right_dir, sizeof right_dir, "coordinator-test-right-%ld", (long)CP_TEST_PID);
+    cp_coordinator *left, *right;
+    assert(cp_coordinator_open(left_dir, 4, 8, &left) == CP_OK);
+    assert(cp_coordinator_open(right_dir, 3, 8, &right) == CP_OK);
+    for (uint64_t key = 0; key < 64; ++key) {
+        assert(cp_coordinator_put(left, key, key + 200) == CP_OK);
+        assert(cp_coordinator_put(right, key + 32, key + 400) == CP_OK);
+    }
+    cp_coordinator_close(left);
+    cp_coordinator_close(right);
+    assert(cp_coordinator_open(left_dir, 4, 8, &left) == CP_OK);
+    cp_coordinator *missing = NULL;
+    for (int i = 0; i < 2; ++i)
+        assert(cp_coordinator_open_existing(right_dir, 4, 8, &missing) == CP_E_IO && !missing);
+    assert(cp_coordinator_open_existing(right_dir, 3, 8, &right) == CP_OK);
+
+    cp_join_row *rows = NULL;
+    size_t count = 0;
+    assert(cp_coordinator_join_stores(left, right, &rows, &count) == CP_OK && count == 32);
+    unsigned char seen[32] = {0};
+    for (size_t i = 0; i < count; ++i) {
+        uint64_t key = rows[i].key;
+        assert(key >= 32 && key < 64 && !seen[key - 32]);
+        assert(rows[i].left_value == key + 200 && rows[i].right_value == key + 368);
+        seen[key - 32] = 1;
+    }
+    free(rows);
+    assert(cp_coordinator_join_stores(left, left, &rows, &count) == CP_OK && count == 64);
+    for (size_t i = 0; i < count; ++i)
+        assert(rows[i].left_value == rows[i].right_value);
+    free(rows);
+    cp_coordinator_close(right);
+    cp_coordinator_close(left);
+}
+
+static void test_sampled_join(void) {
+    enum { ROWS = 2048 };
+    cp_coordinator *coordinator;
+    assert(cp_coordinator_open("test-data", 3, 8, &coordinator) == CP_OK);
+    cp_kv *left = malloc(ROWS * sizeof(*left));
+    assert(left);
+    for (size_t i = 0; i < ROWS; ++i)
+        left[i] = (cp_kv){i % 2 ? i + 1 : 0, i};
+    cp_kv right[] = {{0, 100}};
+    cp_join_row *rows = NULL;
+    size_t count;
+    assert(cp_coordinator_join(coordinator, left, ROWS, right, 1, &rows, &count) == CP_OK);
+    assert(count == ROWS / 2);
+    unsigned char seen[ROWS / 2] = {0};
+    for (size_t i = 0; i < count; ++i) {
+        uint64_t value = rows[i].left_value;
+        assert(rows[i].key == 0 && rows[i].right_value == 100);
+        assert(value < ROWS && value % 2 == 0 && !seen[value / 2]);
+        seen[value / 2] = 1;
+    }
+    free(rows);
+    const char *path = "test-join-sample.txt";
+    FILE *report = fopen(path, "w+");
+    assert(report);
+    cp_coordinator_explain(coordinator, left, ROWS, right, 1, report);
+    rewind(report);
+    char line[256];
+    assert(fgets(line, sizeof line, report));
+    assert(strstr(line, "hot_keys=1 left_samples=1024 right_samples=1 "
+                        "left_threshold=4 right_threshold=8"));
+    fclose(report);
+    remove(path);
+    free(left);
+    cp_coordinator_close(coordinator);
+}
+
 static void test_join_redistribution(void) {
     cp_coordinator *coordinator;
     assert(cp_coordinator_open("test-data", 3, 8, &coordinator) == CP_OK);
@@ -680,8 +919,12 @@ static void test_join_redistribution(void) {
     rewind(report);
     for (int mitigate = 0; mitigate <= 1; ++mitigate) {
         size_t shards, left_count, right_count, hot;
-        assert(fscanf(report, " shards=%zu left=%zu right=%zu hot_keys=%zu", &shards, &left_count,
-                      &right_count, &hot) == 4);
+        size_t ls, rs, lt, rt;
+        assert(fscanf(report,
+                      " shards=%zu left=%zu right=%zu hot_keys=%zu left_samples=%zu "
+                      "right_samples=%zu left_threshold=%zu right_threshold=%zu",
+                      &shards, &left_count, &right_count, &hot, &ls, &rs, &lt, &rt) == 8);
+        assert(ls == 9 && rs == 2 && lt == 8 && rt == 8);
         assert(shards == 3 && left_count == 9 && right_count == 2 && hot == 1);
         for (size_t i = 0; i < shards; ++i) {
             size_t shard, moved;
@@ -708,17 +951,23 @@ int main(void) {
     test_buffer_pool_partial_read();
     test_tree_wal();
     test_tree_boundaries_and_updates();
+    test_put_allocation_failure();
     test_wal_io_failures();
     test_checkpoint_metadata_failures();
     test_recovery_read_failures();
     test_checkpoint_recovery_before_wal_reuse();
+    test_recovery_prefers_latest_snapshot();
+    test_recovery_rejects_reclaimed_fallback();
     test_empty_checkpoint_file();
     test_wal_capacity_reclamation();
+    test_upgrade_v2_checkpoint();
     test_file_persistence();
     test_coordinator_storage();
     test_parallel_scan();
     test_join();
     test_join_redistribution();
+    test_join_stores();
+    test_sampled_join();
     puts("CrashPad tests passed");
     return 0;
 }

@@ -19,7 +19,8 @@ typedef int (*cp_scan_fn)(uint64_t key, uint64_t value, void *context);
  * after closing the store. `buffer_pages` sets its checkpoint buffer pool. */
 cp_status cp_store_open(cp_blockdev *dev, size_t buffer_pages, cp_store **out);
 void cp_store_close(cp_store *store);
-/* An ambiguous WAL write/sync error puts the store into needs-recovery state.
+/* A full WAL is checkpointed before reusing a slot.
+ * An ambiguous WAL write/sync error puts the store into needs-recovery state.
  * Puts then return CP_E_IO until cp_store_recover succeeds. */
 cp_status cp_store_put(cp_store *store, uint64_t key, uint64_t value);
 cp_status cp_store_get(cp_store *store, uint64_t key, uint64_t *value_out);
@@ -38,6 +39,9 @@ cp_blockdev *cp_store_device(cp_store *store);
 typedef struct cp_coordinator cp_coordinator;
 cp_status cp_coordinator_open(const char *directory, size_t nshards, size_t buffer_pages_per_shard,
                               cp_coordinator **out);
+/* Open an existing directory and require all configured shard files. */
+cp_status cp_coordinator_open_existing(const char *directory, size_t nshards,
+                                       size_t buffer_pages_per_shard, cp_coordinator **out);
 void cp_coordinator_close(cp_coordinator *coordinator);
 cp_status cp_coordinator_put(cp_coordinator *, uint64_t key, uint64_t value);
 cp_status cp_coordinator_get(cp_coordinator *, uint64_t key, uint64_t *value);
@@ -52,6 +56,10 @@ cp_status cp_coordinator_join(cp_coordinator *, const cp_kv *left, size_t nleft,
 cp_status cp_coordinator_join_ex(cp_coordinator *, const cp_kv *left, size_t nleft,
                                  const cp_kv *right, size_t nright, int mitigate_hot_keys,
                                  cp_join_row **out_rows, size_t *out_count);
+/* Join every stored key shared by both relations. Each shard is read independently.
+ * The caller owns the returned rows. The left coordinator sets the worker count. */
+cp_status cp_coordinator_join_stores(cp_coordinator *left, cp_coordinator *right,
+                                     cp_join_row **out_rows, size_t *out_count);
 void cp_coordinator_explain(cp_coordinator *, const cp_kv *left, size_t nleft, const cp_kv *right,
                             size_t nright, FILE *out);
 void cp_coordinator_explain_ex(cp_coordinator *, const cp_kv *left, size_t nleft,

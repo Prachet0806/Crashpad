@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {"title": "CrashPad shard file", "quality_profile": "showcase", "legend":{"mode":"hidden"}},
+  "layout": {"mode": "grid", "origin": [80,80], "cols": 3, "cellW": 250, "cellH": 92, "gapX": 56, "gapY": 105},
+  "components": [
+    {"id":"meta-a","type":"database","label":"Metadata A","sublabel":"0x000000–0x000FFF","row":0,"col":0},
+    {"id":"wal","type":"database","label":"Write-ahead log","sublabel":"0x001000–0x400FFF","row":0,"col":1},
+    {"id":"meta-b","type":"database","label":"Metadata B","sublabel":"0x7FF000–0x7FFFFF","row":0,"col":2},
+    {"id":"snapshot-a","type":"database","label":"Snapshot A","sublabel":"0x800000–0xBFFFFF","row":1,"col":0},
+    {"id":"snapshot-b","type":"database","label":"Snapshot B","sublabel":"0xC00000–0xFFFFFF","row":1,"col":2}
+  ],
+  "connections":[
+    {"from":"meta-a","to":"snapshot-a","label":"Identifies generation","labelDy":24},
+    {"from":"meta-b","to":"snapshot-b","label":"Identifies generation","labelDy":24}
+  ]
+}

@@ -1,6 +1,6 @@
 # CrashPad bug ledger
 
-Failures below were reproduced during the initial implementation and fixed before the current regression run. The listed results are local to the recorded source revision; hosted CI has not been run.
+This ledger records failures found during implementation and final review. The verification section identifies the working tree tested locally. The README records hosted CI by commit.
 
 | ID | Reproducer | Root cause | Fix | Regression |
 |---|---|---|---|---|
@@ -10,10 +10,28 @@ Failures below were reproduced during the initial implementation and fixed befor
 | B4 | The first 1,000-key lookup test reported key 1 as 929 instead of 689. | The test oracle applied the forward key permutation to a lookup key instead of recording the value associated with each inserted key. | Record expected values by generated key before insertion. | Same deterministic property test now compares against the correct reference array. |
 | B5 | Reopening concurrently written shard files failed on Windows, with corrupted WAL transaction fields and page values. | The Windows CRT opened file devices in text mode, translating `0x0A` bytes during `_write` and shifting binary records. | Add `O_BINARY` to the Windows file-open flags. | Coordinator storage regression writes concurrently to shards, closes, reopens, and checks persisted keys; full CTest passes. |
 | B6 | Release-mode page verification rejected a compacted, checksummed page. | The copy-then-zero checksum verification path disagreed with an independent recomputation under optimization. | Verify CRC32C in segments around a zero checksum field, without copying or mutating a typed page view. | Release and Debug page, store, fuzz-smoke, and crash-explorer CTests pass. |
-| B7 | Reusing tx slots after a checkpoint could replay stale records, and overwriting the only snapshot could destroy the last recoverable copy during a later checkpoint. | WAL slots had no checkpoint-generation identity, and snapshot pages plus the sole metadata page were overwritten in place. | Tag WAL records by generation; alternate two snapshot regions and two metadata pages; publish the new metadata only after snapshot sync, then reset the tx slot counter. | Explorer sweeps 420 schedules across three checkpoints and two WAL generations, including torn metadata/page writes. |
-| B8 | A deterministic `CP_E_RANGE` at the WAL cap poisoned the store and prevented checkpoint reuse. | Every failed `put`, including a pre-I/O capacity rejection, was treated as an ambiguous device failure. | Poison only on ambiguous I/O/crash statuses; capacity errors remain recoverable by checkpointing. | A 4,096-put cap test checkpoints and successfully writes into the next generation. |
+| B7 | Reusing WAL slots could replay stale records, and overwriting the only snapshot could destroy the last recoverable copy. | WAL slots lacked generation identity and checkpoint pages were overwritten in place. | Alternate snapshot and metadata pairs and sync the new metadata before reusing WAL slots. Validate logical transaction IDs and generations when reading circular WAL slots. | The crash explorer covers torn snapshot and metadata pages, automatic checkpoint publication, and WAL slot reuse. |
+| B8 | A deterministic `CP_E_RANGE` at the WAL cap poisoned the store and prevented checkpoint reuse. | A pre-I/O capacity rejection was treated as an ambiguous device failure. | A full ring triggers a checkpoint before the next append. Deterministic capacity errors leave the store available for retry. | `test_wal_capacity_reclamation` covers 8,209 acknowledged puts, two automatic checkpoints, crash recovery, and continued writes. |
 | B9 | A failed partial page read could overwrite bytes in a still-valid buffer frame. | Fetch read directly into the selected cache frame before I/O success was known. | Read and verify into a temporary page, then publish it to the frame only on success. | Injected partial-read failure leaves the prior cached page readable. |
 | B10 | A metadata write or sync failure during checkpoint publication left the live store accepting writes despite ambiguous generation state. | Checkpoint error handling did not distinguish an unpublished snapshot from an attempted metadata commit. | Poison the store once metadata publication is attempted; require recovery to select the valid generation before more puts or checkpoints. | Injected metadata-write and metadata-sync failures block writes until recovery, then survive reopen. |
 | B11 | Retaining the next prepare after a failed checkpoint sync could lose an acknowledged key. | Recovery could see unsynced checkpoint metadata in the device cache and let the next put overwrite WAL slots needed by the previous generation. | Sync before proceeding with the recovered checkpoint on reopen or after an ambiguous write. | Fail metadata sync and the first recovery sync, retry recovery, and crash after the first reused WAL slot is overwritten. |
 | B12 | A transient failure reading WAL or snapshot data could publish an incomplete recovered tree. | WAL reads that failed looked like the end of the log, and snapshot I/O errors looked like corruption. | Return recovery I/O errors and publish the rebuilt tree only after successful recovery. | Inject partial metadata, leaf, prepare, and commit reads during open and live recovery. |
 | B13 | A put after an empty file-backed checkpoint disappeared on reopen. | Recovery required the file to reach the snapshot region even when the checkpoint stored zero leaf pages. | Check the snapshot region bounds only when leaf pages exist. | Checkpoint an empty file, put one key, then reopen and verify its value. |
+| B14 | Reopening or recovering could fail on an unreadable leaf in the older snapshot even though the newer checkpoint was usable. | Recovery loaded both snapshots before choosing a generation. | Read both descriptors, then load the newest candidate first. | `test_recovery_prefers_latest_snapshot` injects a read error in the older leaf and verifies open and in-place recovery. It also verifies valid fallback when the older WAL is intact. |
+| B15 | After wraparound, a damaged newest snapshot could cause recovery to accept an older tree and lose acknowledged writes. | Replay treated a slot reused by a newer generation as the end of the older WAL. Fallback did not check how many acknowledged operations it had recovered. | Reject a valid newer-generation prepare at the replay boundary. Enforce the operation count from a readable newer descriptor and preserve the published tree if in-place recovery would roll back acknowledged writes. | `test_recovery_rejects_reclaimed_fallback` checks crashes around the second checkpoint and the first reused prepare, then verifies reopen and in-place corruption errors when the fallback is incomplete. |
+
+## Final local verification
+
+All four CTest targets passed in each configuration on the uncommitted working tree after the final fixes.
+
+| Environment | Configurations | CTest result |
+|---|---|---:|
+| Ubuntu 22.04 under WSL2, GCC 11.4 | Linux Debug and Release | 4/4 each |
+| Ubuntu 22.04 under WSL2, Clang 14.0 | Linux Debug with ASan and UBSan | 4/4 |
+| Windows MSYS2 UCRT64 and Ninja, GCC 15.2 | Windows Debug and Release | 4/4 each |
+
+The crash explorer passed 1,414 schedules across 190 crash points and caught all four mutants.
+
+## Hosted CI
+
+The hosted results apply to the earlier formatting commit `3f48124`. See the [hosted CI record in the README](../README.md#hosted-ci).

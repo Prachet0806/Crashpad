@@ -25,7 +25,8 @@ cp_status cp_page_verify(const cp_page *p, uint64_t id) {
     if (h->magic != CP_PAGE_MAGIC || h->version != CP_PAGE_VERSION || h->page_id != id ||
         h->reserved != 0 || h->type > CP_PAGE_BTREE_LEAF)
         return CP_E_CORRUPT;
-    if (h->free_lower != (uint16_t)(CP_PAGE_HEADER_SIZE + h->nslots * sizeof(cp_slot)) ||
+    if (h->nslots > (CP_PAGE_SIZE - CP_PAGE_HEADER_SIZE) / sizeof(cp_slot) ||
+        h->free_lower != CP_PAGE_HEADER_SIZE + h->nslots * sizeof(cp_slot) ||
         h->free_lower > h->free_upper || h->free_upper > CP_PAGE_SIZE)
         return CP_E_CORRUPT;
     uint32_t got = h->checksum;

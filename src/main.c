@@ -67,9 +67,19 @@ static int read_relation(const char *path, cp_kv **rows, size_t *count) {
     *count = n;
     return 1;
 }
+static void print_join(cp_status status, const cp_join_row *rows, size_t count) {
+    if (status != CP_OK) {
+        puts("join failed");
+        return;
+    }
+    for (size_t i = 0; i < count; ++i)
+        printf("%llu %llu %llu\n", (unsigned long long)rows[i].key,
+               (unsigned long long)rows[i].left_value, (unsigned long long)rows[i].right_value);
+}
+
 static void usage(void) {
     puts("commands: put KEY VALUE | get KEY | scan FIRST LAST | join LEFT_FILE RIGHT_FILE | "
-         "explain LEFT_FILE RIGHT_FILE | quit");
+         "join-store RIGHT_DIRECTORY | explain LEFT_FILE RIGHT_FILE | quit");
     puts("relation files contain one unsigned KEY VALUE pair per line (comma or whitespace "
          "separated)");
 }
@@ -139,16 +149,26 @@ int main(int argc, char **argv) {
             cp_join_row *joined = NULL;
             size_t n = 0;
             status = cp_coordinator_join(coordinator, left, nl, right, nr, &joined, &n);
-            if (status == CP_OK)
-                for (size_t i = 0; i < n; i++)
-                    printf("%llu %llu %llu\n", (unsigned long long)joined[i].key,
-                           (unsigned long long)joined[i].left_value,
-                           (unsigned long long)joined[i].right_value);
-            else
-                puts("join failed");
+            print_join(status, joined, n);
             free(joined);
             free(left);
             free(right);
+        } else if (!strcmp(command, "join-store")) {
+            char *path = strtok_r(NULL, " \t\r\n", &save);
+            if (!path) {
+                puts("usage: join-store RIGHT_DIRECTORY");
+                continue;
+            }
+            cp_coordinator *right = NULL;
+            cp_join_row *joined = NULL;
+            size_t count = 0;
+            status = cp_coordinator_open_existing(path, cp_coordinator_shard_count(coordinator), 64,
+                                                  &right);
+            if (status == CP_OK)
+                status = cp_coordinator_join_stores(coordinator, right, &joined, &count);
+            print_join(status, joined, count);
+            free(joined);
+            cp_coordinator_close(right);
         } else if (!strcmp(command, "explain")) {
             char *a = strtok_r(NULL, " \t\r\n", &save), *b = strtok_r(NULL, " \t\r\n", &save);
             if (!a || !b) {

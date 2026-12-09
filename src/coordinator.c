@@ -33,10 +33,11 @@ static uint64_t hash_key(uint64_t x) {
     x *= UINT64_C(0x94d049bb133111eb);
     return x ^ (x >> 31);
 }
-cp_status cp_coordinator_open(const char *dir, size_t n, size_t bp, cp_coordinator **out) {
+static cp_status coordinator_open(const char *dir, size_t n, size_t bp, int create,
+                                  cp_coordinator **out) {
     if (!dir || !n || !out)
         return CP_E_RANGE;
-    if (cp_mkdir(dir) && errno != EEXIST)
+    if (create && cp_mkdir(dir) && errno != EEXIST)
         return CP_E_IO;
     cp_coordinator *c = calloc(1, sizeof(*c));
     if (!c)
@@ -60,7 +61,7 @@ cp_status cp_coordinator_open(const char *dir, size_t n, size_t bp, cp_coordinat
             return CP_E_NOMEM;
         }
         snprintf(c->s[i].path, z, "%s/shard-%zu.db", dir, i);
-        int missing = cp_access(c->s[i].path) != 0 && errno == ENOENT;
+        int missing = create && cp_access(c->s[i].path) != 0 && errno == ENOENT;
         cp_status r = cp_file_dev_open(c->s[i].path, 0, &c->s[i].dev);
         if (r != CP_OK && missing)
             r = cp_file_dev_open(c->s[i].path, 1, &c->s[i].dev);
@@ -73,6 +74,12 @@ cp_status cp_coordinator_open(const char *dir, size_t n, size_t bp, cp_coordinat
     }
     *out = c;
     return CP_OK;
+}
+cp_status cp_coordinator_open(const char *dir, size_t n, size_t bp, cp_coordinator **out) {
+    return coordinator_open(dir, n, bp, 1, out);
+}
+cp_status cp_coordinator_open_existing(const char *dir, size_t n, size_t bp, cp_coordinator **out) {
+    return coordinator_open(dir, n, bp, 0, out);
 }
 void cp_coordinator_close(cp_coordinator *c) {
     if (!c)
@@ -113,7 +120,7 @@ cp_status cp_coordinator_get(cp_coordinator *c, uint64_t k, uint64_t *v) {
 }
 typedef struct {
     uint64_t key;
-    size_t nl, nr;
+    size_t nl, nr, next_worker;
     int used;
 } frequency;
 typedef struct {
@@ -298,39 +305,67 @@ static void *join_worker(void *arg) {
     free(t);
     return NULL;
 }
+enum { SAMPLE_LIMIT = 1024, HOT_ROW_THRESHOLD = 8 };
+
+typedef struct {
+    size_t left_count, right_count, left_threshold, right_threshold;
+} skew_sample;
+
+static size_t sample_threshold(size_t total, size_t count) {
+    if (total == count)
+        return HOT_ROW_THRESHOLD;
+    size_t scaled = HOT_ROW_THRESHOLD * count;
+    size_t threshold = scaled / total + (size_t)(scaled % total != 0);
+    return threshold < 2 ? 2 : threshold;
+}
+
+static void sample_relation(frequency *freq, size_t cap, const cp_kv *rows, size_t total,
+                            size_t count, int right) {
+    if (!count)
+        return;
+    size_t width = total / count;
+    size_t wider = total % count;
+    size_t begin = 0;
+    for (size_t i = 0; i < count; ++i) {
+        size_t span = width + (size_t)(i < wider);
+        uint64_t salt = right ? UINT64_C(0xe7037ed1a0b428db) : UINT64_C(0xa0761d6478bd642f);
+        size_t index = begin + (size_t)(hash_key((uint64_t)i ^ salt) % span);
+        frequency *entry = freq_find(freq, cap, rows[index].key, 1);
+        if (right)
+            ++entry->nr;
+        else
+            ++entry->nl;
+        begin += span;
+    }
+}
+
+static int is_hot(const frequency *entry, const skew_sample *sample) {
+    return entry && (entry->nl >= sample->left_threshold || entry->nr >= sample->right_threshold);
+}
+
 static cp_status distribute(cp_coordinator *c, const cp_kv *l, size_t nl, const cp_kv *r, size_t nr,
                             int mitigate, kv_vec *lv, kv_vec *rv, frequency **freq_out,
-                            size_t *freq_cap) {
-    if (nl > SIZE_MAX - nr || nl + nr > SIZE_MAX / 2 - 1)
+                            size_t *freq_cap, skew_sample *sample_out) {
+    skew_sample sample = {0};
+    sample.left_count = nl < SAMPLE_LIMIT ? nl : SAMPLE_LIMIT;
+    sample.right_count = nr < SAMPLE_LIMIT ? nr : SAMPLE_LIMIT;
+    sample.left_threshold = sample_threshold(nl, sample.left_count);
+    sample.right_threshold = sample_threshold(nr, sample.right_count);
+    size_t cap;
+    if (!power_capacity((sample.left_count + sample.right_count) * 2 + 1, &cap))
         return CP_E_NOMEM;
-    size_t total = nl + nr, cap;
-    if (!power_capacity(total * 2 + 1, &cap)) {
-        return CP_E_NOMEM;
-    }
     frequency *f = calloc(cap, sizeof(*f));
     if (!f)
         return CP_E_NOMEM;
-    for (size_t i = 0; i < nl; i++) {
-        frequency *x = freq_find(f, cap, l[i].key, 1);
-        if (x->nl == SIZE_MAX) {
-            free(f);
-            return CP_E_NOMEM;
-        }
-        x->nl++;
-    }
-    for (size_t i = 0; i < nr; i++) {
-        frequency *x = freq_find(f, cap, r[i].key, 1);
-        if (x->nr == SIZE_MAX) {
-            free(f);
-            return CP_E_NOMEM;
-        }
-        x->nr++;
-    }
+    sample_relation(f, cap, l, nl, sample.left_count, 0);
+    sample_relation(f, cap, r, nr, sample.right_count, 1);
     for (size_t i = 0; i < nl; i++) {
         frequency *x = freq_find(f, cap, l[i].key, 0);
-        size_t target = (mitigate && x && (x->nl >= 8 || x->nr >= 8))
-                            ? i % c->n
-                            : cp_coordinator_shard_for(c, l[i].key);
+        size_t target = cp_coordinator_shard_for(c, l[i].key);
+        if (mitigate && is_hot(x, &sample)) {
+            target = x->next_worker;
+            x->next_worker = (target + 1) % c->n;
+        }
         if (!vec_push(&lv[target], l[i])) {
             free(f);
             return CP_E_NOMEM;
@@ -338,7 +373,7 @@ static cp_status distribute(cp_coordinator *c, const cp_kv *l, size_t nl, const 
     }
     for (size_t i = 0; i < nr; i++) {
         frequency *x = freq_find(f, cap, r[i].key, 0);
-        if (mitigate && x && (x->nl >= 8 || x->nr >= 8)) {
+        if (mitigate && is_hot(x, &sample)) {
             for (size_t target = 0; target < c->n; target++)
                 if (!vec_push(&rv[target], r[i])) {
                     free(f);
@@ -351,6 +386,8 @@ static cp_status distribute(cp_coordinator *c, const cp_kv *l, size_t nl, const 
     }
     *freq_out = f;
     *freq_cap = cap;
+    if (sample_out)
+        *sample_out = sample;
     return CP_OK;
 }
 cp_status cp_coordinator_join_ex(cp_coordinator *c, const cp_kv *l, size_t nl, const cp_kv *r,
@@ -375,7 +412,7 @@ cp_status cp_coordinator_join_ex(cp_coordinator *c, const cp_kv *l, size_t nl, c
     }
     frequency *f = NULL;
     size_t fcap = 0;
-    cp_status status = distribute(c, l, nl, r, nr, mitigate, lv, rv, &f, &fcap);
+    cp_status status = distribute(c, l, nl, r, nr, mitigate, lv, rv, &f, &fcap, NULL);
     if (status != CP_OK)
         goto done;
     free(f);
@@ -442,6 +479,32 @@ cp_status cp_coordinator_join(cp_coordinator *c, const cp_kv *l, size_t nl, cons
                               size_t nr, cp_join_row **out, size_t *count) {
     return cp_coordinator_join_ex(c, l, nl, r, nr, 1, out, count);
 }
+static int collect_join_row(uint64_t key, uint64_t value, void *context) {
+    return vec_push(context, (cp_kv){key, value});
+}
+
+cp_status cp_coordinator_join_stores(cp_coordinator *left, cp_coordinator *right, cp_join_row **out,
+                                     size_t *count) {
+    if (!left || !right || !out || !count)
+        return CP_E_RANGE;
+    *out = NULL;
+    *count = 0;
+    kv_vec l = {0}, r = {0};
+    cp_status status = cp_coordinator_scan(left, 0, UINT64_MAX, collect_join_row, &l);
+    if (status == CP_OK && right != left)
+        status = cp_coordinator_scan(right, 0, UINT64_MAX, collect_join_row, &r);
+    if (status == CP_E_IO)
+        status = CP_E_NOMEM; /* Collection callback cancelled. */
+    if (status == CP_OK) {
+        const kv_vec *right_rows = right == left ? &l : &r;
+        status =
+            cp_coordinator_join(left, l.data, l.n, right_rows->data, right_rows->n, out, count);
+    }
+    free(l.data);
+    free(r.data);
+    return status;
+}
+
 void cp_coordinator_explain(cp_coordinator *c, const cp_kv *l, size_t nl, const cp_kv *r, size_t nr,
                             FILE *out) {
     cp_coordinator_explain_ex(c, l, nl, r, nr, 1, out);
@@ -461,17 +524,21 @@ void cp_coordinator_explain_ex(cp_coordinator *coordinator, const cp_kv *left, s
 
     frequency *freq = NULL;
     size_t cap = 0;
+    skew_sample sample;
     cp_status status = distribute(coordinator, left, left_count, right, right_count, mitigate, lv,
-                                  rv, &freq, &cap);
+                                  rv, &freq, &cap, &sample);
     if (status != CP_OK) {
         fprintf(out, "explain unavailable: status=%d\n", status);
     } else {
         size_t hot = 0;
         for (size_t i = 0; i < cap; ++i)
-            if (freq[i].used && (freq[i].nl >= 8 || freq[i].nr >= 8))
+            if (freq[i].used && is_hot(&freq[i], &sample))
                 ++hot;
-        fprintf(out, "shards=%zu left=%zu right=%zu hot_keys=%zu\n", coordinator->n, left_count,
-                right_count, hot);
+        fprintf(out,
+                "shards=%zu left=%zu right=%zu hot_keys=%zu "
+                "left_samples=%zu right_samples=%zu left_threshold=%zu right_threshold=%zu\n",
+                coordinator->n, left_count, right_count, hot, sample.left_count, sample.right_count,
+                sample.left_threshold, sample.right_threshold);
         for (size_t dest = 0; dest < coordinator->n; ++dest) {
             size_t moved = 0;
             for (size_t i = 0; i < lv[dest].n; ++i)
