@@ -1,6 +1,6 @@
 # CrashPad bug ledger
 
-This ledger records failures found during implementation and final review. The verification section identifies the working tree tested locally. The README records hosted CI by commit.
+This ledger records failures found during implementation and final review. The verification section lists local test results. The README records hosted CI by commit.
 
 | ID | Reproducer | Root cause | Fix | Regression |
 |---|---|---|---|---|
@@ -22,7 +22,7 @@ This ledger records failures found during implementation and final review. The v
 
 ## Final local verification
 
-All four CTest targets passed in each configuration on the uncommitted working tree after the final fixes.
+All four CTest targets passed in each configuration after the WAL wraparound and checkpoint recovery fixes.
 
 | Environment | Configurations | CTest result |
 |---|---|---:|
@@ -34,4 +34,4 @@ The crash explorer passed 1,414 schedules across 190 crash points and caught all
 
 ## Hosted CI
 
-The hosted results apply to the earlier formatting commit `3f48124`. See the [hosted CI record in the README](../README.md#hosted-ci).
+All four hosted jobs passed on the rerun of commit `b815d00`. See the [hosted CI record in the README](../README.md#hosted-ci).

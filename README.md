@@ -1,6 +1,8 @@
 # CrashPad
 
-CrashPad is a C11 storage-engine prototype built to make persistence and recovery behavior inspectable. It includes a file block device, a deterministic simulated device, checksummed slotted pages, a clock buffer pool, a B+-tree index, a redo log, hash-sharded stores, and a parallel in-memory hash join.
+**CrashPad makes crash recovery testable by reconstructing disk state at each simulated crash point and checking which writes survive.**
+
+The C11 storage engine includes file and simulated block devices, checksummed slotted pages, a clock buffer pool, a B+-tree, a redo log, hash-sharded stores, and a parallel in-memory hash join.
 
 ## Current implementation status
 
@@ -9,14 +11,14 @@ CrashPad is a C11 storage-engine prototype built to make persistence and recover
 | File and simulated block devices | Implemented; writes are sector aligned; simulator can lose, reorder, and tear unsynced writes. |
 | Slotted pages | Implemented with CRC32C, validation, compaction, and page I/O. |
 | Clock buffer pool | Implemented with pinning, dirty-page eviction, and a WAL-flush callback; used when writing snapshots. |
-| B+-tree | Insert, update, lookup, range scan, leaf/internal splits; leaf key/value pages are persisted at checkpoints and the index is rebuilt on open. |
+| B+-tree | Insert, update, lookup, range scan, and leaf and internal splits. Open rebuilds the B+-tree in memory from checkpointed leaf rows, then replays the WAL. |
 | WAL | Circular WAL with 4,096 physical prepare/commit pairs. A full ring triggers a checkpoint before slot reuse. |
 | Checkpoint | Alternates checksummed snapshot and metadata pages. Recovery selects the newest valid pair and replays from its logical transaction position. |
 | Crash explorer | Checks historical boundaries, write loss, reordering, sector tears, checkpoint publication, and WAL wraparound. It tests recovery against an exact reference map. |
 | Scans and joins | File-backed hash shards support parallel range scans and joins over stored rows. The hash join uses deterministic sampling to identify skew. |
 | Shell and benchmarks | Small key/value shell. The store benchmark uses a no-op device to measure B+-tree and WAL CPU overhead. |
 
-Before writing the WAL, a put reserves every node that a split could require. After the WAL sync, applying the insert allocates no memory. Each snapshot slot reserves 4 MiB (1,024 leaf pages). A checkpoint for a larger tree returns `CP_E_RANGE`.
+Before writing the WAL, a put reserves every node that a split could require. After the WAL sync, applying the insert allocates no memory.
 
 ## Build and run
 
@@ -55,6 +57,7 @@ See the [on-disk design](docs/on-disk-design.md) for offsets and the checkpoint 
 - A `put` is acknowledged after its prepare and commit sectors have been written and the device sync succeeds.
 - Recovery replays contiguous, CRC-valid prepare/commit pairs in transaction order. Replaying the log repeatedly is idempotent because each key's latest committed value replaces its earlier value.
 - Checkpoints alternate between metadata/snapshot pairs. Active WAL slots are reusable only after the new metadata sync succeeds. Logical transaction IDs and generations distinguish reused slots from stale records.
+- The next storage capacity limit is the fixed snapshot slot. A checkpoint over **1,024 leaf pages (4 MiB)** returns `CP_E_RANGE`. Once the WAL fills, further puts return that error if the checkpoint cannot fit.
 - Recovery reads both metadata descriptors, then loads the newest candidate first. If its leaf pages are corrupt, the older snapshot and WAL must recover at least the newer descriptor's operation count. A valid newer-generation prepare at a reused slot also rules out fallback.
 - The simulator reconstructs the durable image at the selected historical trace point, then applies the selected fate of unsynced writes.
 - An acknowledged write must be recovered. An unacknowledged write may be absent or present if its complete commit pair reached the simulated disk.
@@ -112,7 +115,7 @@ The recorded Windows build used GCC 15.2 through MinGW and Ninja. The join timin
 
 ## Final local verification
 
-The uncommitted working tree was retested after the final WAL wraparound and checkpoint recovery fixes.
+These local results cover the WAL wraparound and checkpoint recovery fixes.
 
 | Configuration | Environment | Compiler | CTest result |
 |---|---|---|---:|
@@ -126,4 +129,4 @@ The sanitizer run enabled leak detection and halted on sanitizer errors. It pass
 
 ## Hosted CI
 
-On the earlier formatting commit `3f48124`, all four hosted jobs passed. The jobs covered Linux Debug, Linux Release, Linux ASan/UBSan, and Windows Debug. [GitHub Actions run 48017498129](https://github.com/Prachet0806/Crashpad/actions/runs/48017498129)
+All four hosted jobs passed on the rerun of commit `b815d00`. The jobs covered Linux Debug, Linux Release, Linux ASan/UBSan, and Windows Debug. [GitHub Actions run 48259249447, attempt 2](https://github.com/Prachet0806/Crashpad/actions/runs/48259249447)
